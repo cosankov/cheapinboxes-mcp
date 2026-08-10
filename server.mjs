@@ -1,0 +1,507 @@
+#!/usr/bin/env node
+// CheapInboxes + Porkbun MCP server — internal tool for the cold-email domain pipeline.
+// Buy domains on Porkbun → import into CheapInboxes → provision mailboxes → sync to sending platforms.
+// Spec: docs/superpowers/specs/2026-08-10-cheapinboxes-mcp-design.md
+
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+
+// ---------- credentials ----------
+// process.env always wins. Otherwise keys come from the first .env file found:
+// $CHEAPINBOXES_MCP_ENV → .env next to server.mjs → ../.secrets/.env (internal layout).
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ENV_CANDIDATES = [
+  process.env.CHEAPINBOXES_MCP_ENV,
+  path.join(__dirname, ".env"),
+  path.resolve(__dirname, "..", ".secrets", ".env"),
+].filter(Boolean);
+let ENV_PATH = ENV_CANDIDATES[1];
+
+function loadEnvFile() {
+  for (const candidate of ENV_CANDIDATES) {
+    let text;
+    try {
+      text = readFileSync(candidate, "utf8");
+    } catch {
+      continue; // try next candidate — env vars alone are also fine
+    }
+    ENV_PATH = candidate;
+    const out = {};
+    for (const line of text.split("\n")) {
+      if (line.trim().startsWith("#")) continue;
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+      if (m) out[m[1]] = m[2].replace(/^["']|["']$/g, "");
+    }
+    return out;
+  }
+  return {};
+}
+const fileEnv = loadEnvFile();
+const env = (key, fallback) => process.env[key] ?? fileEnv[key] ?? fallback;
+
+function requireKey(name, hint) {
+  const v = env(name);
+  if (!v) throw new Error(`Missing ${name} — export it as an env var or add it to ${ENV_PATH} (${hint}).`);
+  return v;
+}
+
+const CI_BASE = env("CHEAPINBOXES_BASE_URL", "https://api.cheapinboxes.com");
+const PB_BASE = env("PORKBUN_BASE_URL", "https://api.porkbun.com/api/json/v3");
+
+// ---------- HTTP helpers ----------
+async function ciFetch(method, apiPath, { query, body } = {}) {
+  const key = requireKey("CHEAPINBOXES_API_KEY", "CheapInboxes dashboard → Integrations → API");
+  const url = new URL(CI_BASE + apiPath);
+  if (query) {
+    for (const [k, v] of Object.entries(query)) {
+      if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+    }
+  }
+  const res = await fetch(url, {
+    method,
+    headers: {
+      Authorization: `Bearer ${key}`,
+      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch { data = text; }
+  if (!res.ok) {
+    const detail = typeof data === "string" ? data.slice(0, 1000) : JSON.stringify(data);
+    throw new Error(`CheapInboxes ${res.status} on ${method} ${apiPath}: ${detail}`);
+  }
+  return data;
+}
+
+async function pbFetch(apiPath, body = {}, { idempotencyKey } = {}) {
+  const apikey = requireKey("PORKBUN_API_KEY", "porkbun.com → Account → API Access");
+  const secretapikey = requireKey("PORKBUN_SECRET_KEY", "porkbun.com → Account → API Access");
+  const res = await fetch(PB_BASE + apiPath, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
+    },
+    body: JSON.stringify({ apikey, secretapikey, ...body }),
+  });
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch { data = text; }
+  if (typeof data !== "object" || data === null) {
+    throw new Error(`Porkbun ${res.status} on ${apiPath}: ${String(text).slice(0, 500)}`);
+  }
+  if (data.status === "ERROR") {
+    // Relay limits/ttlRemaining so rate-limit waits are self-evident.
+    throw new Error(`Porkbun ${apiPath}: ${JSON.stringify(data)}`);
+  }
+  return data;
+}
+
+// ---------- server + tool wrapper ----------
+const server = new McpServer({ name: "cheapinboxes", version: "1.0.0" });
+
+const asResult = (data) => ({
+  content: [{ type: "text", text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }],
+});
+
+function tool(name, description, shape, handler) {
+  server.registerTool(name, { description, inputSchema: shape }, async (args) => {
+    try {
+      return asResult(await handler(args ?? {}));
+    } catch (e) {
+      return { content: [{ type: "text", text: String(e?.message ?? e) }], isError: true };
+    }
+  });
+}
+
+// ---------- runbook ----------
+const RUNBOOK = `# End-to-end runbook: Porkbun domain → CheapInboxes mailboxes → sending platform
+
+1. porkbun_check_domain per candidate — availability + live price. Rate limit: 1 check per 10s, space them out.
+2. porkbun_register_domain with dry_run:true (default) — verify wouldSucceed + sufficientFunds. Then repeat with
+   dry_run:false and cost_cents exactly matching the checked price. This CHARGES the Porkbun account.
+3. ci_stage_imports with the purchased domains (source_provider "porkbun") — returns staged_import_id per domain.
+4. ci_quote with a cart of {domain, tld, staged_import_id, mailboxes:{provider, count}} — domain lines are $0 for
+   imports; sanity-check total_today_cents and monthly.
+5. ci_checkout with the same domains plus mailbox personas ({first_name, last_name, email_prefix} per account),
+   optionally integration_id to auto-connect to Instantly/Smartlead. This CHARGES the CheapInboxes card.
+6. Poll ci_list_domains with order_id until each imported domain has nameservers (or ci_domain_nameservers per
+   domain to assign/fetch them explicitly).
+7. porkbun_set_nameservers on each domain with the CheapInboxes nameservers. Propagation triggers provisioning.
+8. Poll ci_get_domain until status "active" (include_runs:true shows provisioning-step history for debugging).
+9. ci_list_mailboxes / ci_mailbox_credentials for logins (password, app password, IMAP/SMTP), or
+   ci_sync_integration to push all mailboxes to the sending platform.
+
+Anything not covered by a curated tool: ci_api (raw CheapInboxes REST) or porkbun_api (raw Porkbun POST).
+Billing sanity: ci_billing_summary. Mailbox unit pricing / volume tiers: ci_mailbox_pricing.`;
+
+tool(
+  "runbook",
+  "Return the canonical end-to-end flow for buying a domain on Porkbun, importing it into CheapInboxes, provisioning mailboxes, and syncing to a sending platform. Read this first when orchestrating the full pipeline.",
+  {},
+  async () => RUNBOOK
+);
+
+// ---------- Porkbun tools ----------
+tool(
+  "porkbun_ping",
+  "Verify Porkbun API credentials. Returns your public IP and credentialsValid.",
+  {},
+  async () => pbFetch("/ping")
+);
+
+tool(
+  "porkbun_pricing",
+  "Porkbun registration/renewal/transfer price sheet, optionally filtered to specific TLDs (no leading dots).",
+  { tlds: z.array(z.string()).optional().describe('e.g. ["com","net","info"]') },
+  async ({ tlds }) => pbFetch("/pricing/get", tlds?.length ? { tlds } : {})
+);
+
+tool(
+  "porkbun_check_domain",
+  "Check availability + live price of one domain on Porkbun. RATE LIMIT: 1 check per 10 seconds — space out batches. The returned price (USD) is what porkbun_register_domain's cost_cents must match.",
+  { domain: z.string().describe('Full domain, e.g. "acmeoutreach.com"') },
+  async ({ domain }) => pbFetch(`/domain/checkDomain/${domain}`)
+);
+
+tool(
+  "porkbun_register_domain",
+  "BILLABLE — register (buy) a domain on Porkbun. dry_run defaults to TRUE (validates + previews cost without charging); pass dry_run:false to actually purchase. cost_cents must exactly match the current price from porkbun_check_domain (Porkbun's double-charge guard). Live runs send agreeToTerms and an auto-generated Idempotency-Key so retries can't double-charge. WHOIS privacy is on by default. Rate limits: 1 attempt/10s, 50 registrations/day.",
+  {
+    domain: z.string().describe('Full domain to register, e.g. "acmeoutreach.com"'),
+    cost_cents: z.number().int().describe("Registration cost in US cents, exactly matching the checked price (e.g. 999 for $9.99)"),
+    dry_run: z.boolean().default(true).describe("true (default) = preview only, no charge; false = real purchase"),
+    whois_privacy: z.boolean().optional().describe("Override WHOIS privacy (default on)"),
+  },
+  async ({ domain, cost_cents, dry_run, whois_privacy }) => {
+    const body = { cost: cost_cents, agreeToTerms: "yes" };
+    if (dry_run) body.dryRun = true;
+    if (whois_privacy !== undefined) body.whoisPrivacy = whois_privacy;
+    return pbFetch(`/domain/create/${domain}`, body, dry_run ? {} : { idempotencyKey: randomUUID() });
+  }
+);
+
+tool(
+  "porkbun_list_domains",
+  "List domains in the Porkbun account (up to 1000 per page).",
+  {
+    start: z.number().int().optional().describe("Pagination offset, default 0"),
+    domain: z.string().optional().describe("Exact-match filter"),
+    name_contains: z.string().optional().describe("Substring filter"),
+    tlds: z.array(z.string()).optional().describe("Filter by TLDs"),
+    expiring_within_days: z.number().int().optional(),
+  },
+  async ({ start, domain, name_contains, tlds, expiring_within_days }) => {
+    const body = {};
+    if (start !== undefined) body.start = start;
+    if (domain) body.domain = domain;
+    if (name_contains) body.nameContains = name_contains;
+    if (tlds?.length) body.tlds = tlds;
+    if (expiring_within_days !== undefined) body.expiringWithinDays = expiring_within_days;
+    return pbFetch("/domain/listAll", body);
+  }
+);
+
+tool(
+  "porkbun_get_nameservers",
+  "Get the authoritative nameservers for a domain in the Porkbun account.",
+  { domain: z.string() },
+  async ({ domain }) => pbFetch(`/domain/getNs/${domain}`)
+);
+
+tool(
+  "porkbun_set_nameservers",
+  "Replace the nameservers for a Porkbun domain — step 7 of the runbook: point the domain at the CheapInboxes nameservers after checkout. Supports dry_run.",
+  {
+    domain: z.string(),
+    ns: z.array(z.string()).min(1).describe('Ordered nameserver hostnames, e.g. ["ns1.cheapinboxes.com","ns2.cheapinboxes.com"]'),
+    dry_run: z.boolean().optional().describe("Validate without applying"),
+  },
+  async ({ domain, ns, dry_run }) => pbFetch(`/domain/updateNs/${domain}`, { ns, ...(dry_run ? { dryRun: true } : {}) })
+);
+
+tool(
+  "porkbun_dns",
+  "Manage DNS records for a Porkbun-hosted domain (only relevant while DNS is still at Porkbun — after handoff to CheapInboxes nameservers, use ci_api /v1/domains/{id}/dns-records instead). action retrieve|create|edit|delete; edit/delete need record_id (from retrieve).",
+  {
+    domain: z.string(),
+    action: z.enum(["retrieve", "create", "edit", "delete"]),
+    record_id: z.string().optional().describe("Required for edit/delete"),
+    type: z.string().optional().describe("A, AAAA, CNAME, MX, TXT, SRV, CAA, ALIAS… (required for create/edit)"),
+    name: z.string().optional().describe('Subdomain; omit for root, "*" for wildcard'),
+    content: z.string().optional().describe("Record value (required for create/edit)"),
+    ttl: z.number().int().optional().describe("Seconds, min ~600"),
+    prio: z.number().int().optional().describe("Priority for MX/SRV"),
+  },
+  async ({ domain, action, record_id, type, name, content, ttl, prio }) => {
+    if (action === "retrieve") return pbFetch(`/dns/retrieve/${domain}`);
+    if ((action === "edit" || action === "delete") && !record_id) throw new Error(`record_id is required for ${action}`);
+    if (action === "delete") return pbFetch(`/dns/delete/${domain}/${record_id}`);
+    if (!type || !content) throw new Error(`type and content are required for ${action}`);
+    const body = { type, content };
+    if (name !== undefined) body.name = name;
+    if (ttl !== undefined) body.ttl = ttl;
+    if (prio !== undefined) body.prio = prio;
+    return action === "create" ? pbFetch(`/dns/create/${domain}`, body) : pbFetch(`/dns/edit/${domain}/${record_id}`, body);
+  }
+);
+
+tool(
+  "porkbun_api",
+  "Raw escape hatch: POST any Porkbun v3 endpoint (SSL bundles, glue records, email forwarding, contacts, marketplace, sandbox…). Credentials are injected automatically. Path is relative to /api/json/v3, e.g. \"/ssl/retrieve/acme.com\".",
+  {
+    path: z.string().describe('Endpoint path starting with "/", e.g. "/domain/getDomain/acme.com"'),
+    body: z.record(z.any()).optional().describe("JSON body (apikey/secretapikey added automatically)"),
+  },
+  async ({ path: apiPath, body }) => pbFetch(apiPath, body ?? {})
+);
+
+// ---------- CheapInboxes tools ----------
+tool(
+  "ci_org",
+  "CheapInboxes org profile + your role — also the cheapest way to verify the API key works.",
+  {},
+  async () => ciFetch("GET", "/v1/org")
+);
+
+tool(
+  "ci_tld_pricing",
+  "TLDs CheapInboxes can register directly, with annual prices (for when buying through CheapInboxes instead of Porkbun).",
+  {},
+  async () => ciFetch("GET", "/v1/discovery/tlds")
+);
+
+tool(
+  "ci_mailbox_pricing",
+  "Per-mailbox pricing with the org's volume-discount tiers applied (based on total active mailbox count).",
+  {},
+  async () => ciFetch("GET", "/v1/discovery/pricing/mailboxes")
+);
+
+tool(
+  "ci_search_domains",
+  "Search domain availability through CheapInboxes (exact match + creative suggestions). Alternative to Porkbun buying when their price/flow wins.",
+  {
+    keyword: z.string().describe('Keyword without TLD, e.g. "acmeoutreach"'),
+    tlds: z.array(z.string()).optional().describe('TLDs without dots, e.g. ["com","co"]; omit for all'),
+  },
+  async ({ keyword, tlds }) => ciFetch("POST", "/v1/discovery/domains/search", { body: { keyword, ...(tlds?.length ? { tlds } : {}) } })
+);
+
+tool(
+  "ci_stage_imports",
+  "Stage domains you already own (e.g. just bought on Porkbun) for import into CheapInboxes — runbook step 3. Returns staged_import_id per domain for use in ci_quote/ci_checkout. Staging is free and reversible.",
+  {
+    domains: z.array(z.string()).min(1).describe('Plain domain names, e.g. ["acme-reach.com"]'),
+    source_provider: z
+      .enum(["manual", "namecheap", "godaddy", "porkbun", "spaceship", "DIY_import", "DFY_import", "migration", "external"])
+      .default("porkbun"),
+  },
+  async ({ domains, source_provider }) => ciFetch("POST", "/v1/domain-imports/bulk", { body: { domains, source_provider } })
+);
+
+tool(
+  "ci_list_staged_imports",
+  "List domains currently staged for import, with validation state and detected issues.",
+  {},
+  async () => ciFetch("GET", "/v1/domain-imports")
+);
+
+tool(
+  "ci_remove_staged_import",
+  "Remove a domain from the import staging area (staged by mistake / no longer wanted).",
+  { id: z.string().describe("Staged import ID") },
+  async ({ id }) => ciFetch("DELETE", `/v1/domain-imports/${id}`)
+);
+
+const cartDomainDesc =
+  'Cart domain objects. For Porkbun imports: {domain, tld, staged_import_id, mailboxes:{provider:"google"|"microsoft", count}} (quote) or mailboxes:{provider, accounts:[{first_name,last_name,email_prefix}]} (checkout). For new CheapInboxes registrations omit staged_import_id.';
+
+tool(
+  "ci_quote",
+  "Itemized price preview for a planned order — runbook step 4. Same domain shape as ci_checkout, so build the cart once. Imported domains (staged_import_id or isExisting:true) are priced at $0. Always run this before ci_checkout.",
+  {
+    domains: z.array(z.record(z.any())).min(1).describe(cartDomainDesc),
+    promo_code: z.string().optional(),
+  },
+  async ({ domains, promo_code }) =>
+    ciFetch("POST", "/v1/orders/quote", { body: { cart: { domains }, ...(promo_code ? { promo_code } : {}) } })
+);
+
+tool(
+  "ci_checkout",
+  "BILLABLE — place an order: registers new domains and/or links staged imports, creates mailboxes, CHARGES the default card on file immediately. Runbook step 5. Mailbox accounts need {first_name, last_name, email_prefix}; optional per-account tags and preferred_password. Optional integration_id auto-connects mailboxes to a sending platform; preferred_mailbox_password sets an order-wide default. For imported domains, nameserver assignment starts automatically — poll ci_list_domains with the returned order_id.",
+  {
+    domains: z.array(z.record(z.any())).min(1).describe(cartDomainDesc),
+    promo_code: z.string().optional(),
+    integration_id: z.string().optional().describe("Integration UUID to auto-connect mailboxes to (from ci_list_integrations)"),
+    preferred_mailbox_password: z.string().optional().describe("Order-wide default password (8-100 chars, upper+lower+digit)"),
+  },
+  async ({ domains, promo_code, integration_id, preferred_mailbox_password }) =>
+    ciFetch("POST", "/v1/orders/checkout", {
+      body: {
+        domains,
+        ...(promo_code ? { promo_code } : {}),
+        ...(integration_id ? { integration_id } : {}),
+        ...(preferred_mailbox_password ? { preferred_mailbox_password } : {}),
+      },
+    })
+);
+
+tool(
+  "ci_get_order",
+  "Get one order (status, cart snapshot, domains, mailboxes, payment) — or list all orders when id is omitted. Poll after checkout until status completed.",
+  { id: z.string().optional().describe("Order ID; omit to list all orders") },
+  async ({ id }) => (id ? ciFetch("GET", `/v1/orders/${id}`) : ciFetch("GET", "/v1/orders"))
+);
+
+tool(
+  "ci_list_domains",
+  "List CheapInboxes domains with status, provider, DNS state, forwarding. Filter by order_id after checkout (runbook step 6) to poll until imported domains have nameservers.",
+  {
+    order_id: z.string().optional(),
+    status: z.string().optional().describe("e.g. provisioning | active | error | pending_ns_verification"),
+    limit: z.number().int().optional(),
+    offset: z.number().int().optional(),
+  },
+  async ({ order_id, status, limit, offset }) => ciFetch("GET", "/v1/domains", { query: { order_id, status, limit, offset } })
+);
+
+tool(
+  "ci_get_domain",
+  "Full detail for one CheapInboxes domain (status, DNS config state, forwarding). include_runs:true also fetches the provisioning-run history — use it to debug stuck provisioning (runbook step 8).",
+  {
+    id: z.string().describe("Domain UUID"),
+    include_runs: z.boolean().optional().describe("Also fetch provisioning-step history"),
+  },
+  async ({ id, include_runs }) => {
+    const domain = await ciFetch("GET", `/v1/domains/${id}`);
+    if (!include_runs) return domain;
+    const runs = await ciFetch("GET", `/v1/domains/${id}/runs`);
+    return { ...domain, ...runs };
+  }
+);
+
+tool(
+  "ci_domain_nameservers",
+  "Assign + return the CheapInboxes nameservers for an imported domain (runbook step 6) — these are the values to set at Porkbun via porkbun_set_nameservers. Imported domains only; safe to retry.",
+  { id: z.string().describe("Domain UUID") },
+  async ({ id }) => ciFetch("POST", `/v1/domains/${id}/setup/nameservers`)
+);
+
+tool(
+  "ci_list_mailboxes",
+  "List mailboxes with status, persona, domain, tags, integration sync state.",
+  {
+    status: z.string().optional().describe("e.g. provisioning | active | paused"),
+    domain_id: z.string().optional(),
+    tag: z.string().optional(),
+    limit: z.number().int().optional(),
+    offset: z.number().int().optional(),
+  },
+  async ({ status, domain_id, tag, limit, offset }) =>
+    ciFetch("GET", "/v1/mailboxes", { query: { status, domain_id, tag, limit, offset } })
+);
+
+tool(
+  "ci_get_mailbox",
+  "Full detail for one mailbox (persona, status, tags, sync state, credential availability).",
+  { id: z.string().describe("Mailbox UUID") },
+  async ({ id }) => ciFetch("GET", `/v1/mailboxes/${id}`)
+);
+
+tool(
+  "ci_mailbox_credentials",
+  "Login credentials for an ACTIVE mailbox: email, password, app password, IMAP/SMTP hosts+ports. Treat output as secrets — don't paste into shared docs.",
+  { id: z.string().describe("Mailbox UUID") },
+  async ({ id }) => ciFetch("GET", `/v1/mailboxes/${id}/credentials`)
+);
+
+tool(
+  "ci_create_mailboxes",
+  "BILLABLE — add N mailboxes (1-100) to an existing ACTIVE domain, with optional persona-name patterns. Charges at the org's per-mailbox rate (check ci_mailbox_pricing first).",
+  {
+    domain_id: z.string().describe("Domain UUID (must be active with completed Workspace/365 setup)"),
+    count: z.number().int().min(1).max(100),
+    first_name_pattern: z.string().optional(),
+    last_name_pattern: z.string().optional(),
+  },
+  async ({ domain_id, count, first_name_pattern, last_name_pattern }) =>
+    ciFetch("POST", `/v1/domains/${domain_id}/mailboxes`, {
+      body: {
+        count,
+        ...(first_name_pattern ? { first_name_pattern } : {}),
+        ...(last_name_pattern ? { last_name_pattern } : {}),
+      },
+    })
+);
+
+tool(
+  "ci_update_mailbox",
+  "Update a mailbox: pause/resume (status), persona names, email prefix (full_email), replace tags, profile picture URL.",
+  {
+    id: z.string().describe("Mailbox UUID"),
+    status: z.enum(["active", "paused"]).optional(),
+    first_name: z.string().optional(),
+    last_name: z.string().optional(),
+    full_email: z.string().optional().describe("Rename prefix; domain part must stay the same"),
+    tags: z.array(z.string()).optional().describe("REPLACES the whole tag list"),
+    profile_picture_url: z.string().nullable().optional(),
+  },
+  async ({ id, ...fields }) => {
+    const body = Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
+    if (!Object.keys(body).length) throw new Error("Provide at least one field to update");
+    return ciFetch("PATCH", `/v1/mailboxes/${id}`, { body });
+  }
+);
+
+tool(
+  "ci_list_integrations",
+  "List sending-platform integrations (Instantly, Smartlead, EmailBison, PlusVibe, custom) with status — source of integration_id for ci_checkout auto-connect and ci_sync_integration.",
+  {},
+  async () => ciFetch("GET", "/v1/integrations")
+);
+
+tool(
+  "ci_sync_integration",
+  "Push mailboxes to a sending platform (runbook step 9). Omit mailbox_ids to sync all eligible mailboxes; can take minutes for large counts.",
+  {
+    id: z.string().describe("Integration UUID"),
+    mailbox_ids: z.array(z.string()).optional().describe("Subset to sync; omit for all"),
+  },
+  async ({ id, mailbox_ids }) =>
+    ciFetch("POST", `/v1/integrations/${id}/sync`, { body: mailbox_ids?.length ? { mailbox_ids } : {} })
+);
+
+tool(
+  "ci_billing_summary",
+  "Billing overview: subscriptions, monthly total, mailbox counts, next billing dates.",
+  {},
+  async () => ciFetch("GET", "/v1/billing/summary")
+);
+
+tool(
+  "ci_api",
+  "Raw escape hatch: call ANY CheapInboxes endpoint not covered by a curated tool — DNS records (/v1/domains/{id}/dns-records), DMARC, forwarding, webhooks, cancellations, invoices, integrations CRUD, org members… Bearer auth is injected automatically. DESTRUCTIVE endpoints (DELETE, /cancel, /transfer-out) act immediately — double-check the path.",
+  {
+    method: z.enum(["GET", "POST", "PATCH", "PUT", "DELETE"]),
+    path: z.string().describe('Path starting with "/v1/", e.g. "/v1/domains/abc/dmarc"'),
+    query: z.record(z.any()).optional().describe("Query params object"),
+    body: z.record(z.any()).optional().describe("JSON body for POST/PATCH/PUT"),
+  },
+  async ({ method, path: apiPath, query, body }) => ciFetch(method, apiPath, { query, body })
+);
+
+// ---------- boot ----------
+const transport = new StdioServerTransport();
+await server.connect(transport);
+console.error(
+  `cheapinboxes-mcp up — CI key ${env("CHEAPINBOXES_API_KEY") ? "present" : "MISSING (ci_* tools will error)"}, Porkbun key ${env("PORKBUN_API_KEY") ? "present" : "MISSING (porkbun_* tools will error)"}`
+);
