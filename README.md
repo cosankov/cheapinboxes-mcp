@@ -4,7 +4,7 @@ MCP server for the [CheapInboxes API](https://api.cheapinboxes.com/docs/) plus [
 
 **buy domains on Porkbun → import them into CheapInboxes → provision Google/Microsoft mailboxes → grab credentials / sync to Instantly, Smartlead, EmailBison, PlusVibe.**
 
-32 tools: 8 for Porkbun, 21 for CheapInboxes, two raw escape hatches that reach every endpoint of both APIs, and a `runbook` tool that teaches the model the end-to-end flow.
+33 tools: 8 for Porkbun, 22 for CheapInboxes (including Azure Inboxes orders), two raw escape hatches that reach every endpoint of both APIs, and a `runbook` tool that teaches the model the end-to-end flow. Every tool that spends money needs an explicit human approval.
 
 ## Setup
 
@@ -22,6 +22,8 @@ npm install
 |---|---|---|
 | `CHEAPINBOXES_API_KEY` | CheapInboxes dashboard → Integrations → API | all `ci_*` tools |
 | `PORKBUN_API_KEY` + `PORKBUN_SECRET_KEY` | porkbun.com → Account → API Access (enable API access per domain too) | all `porkbun_*` tools |
+| `CHEAPINBOXES_PROMO_CODE` (optional) | your CheapInboxes coupon | auto-applied to `ci_quote` / `ci_checkout` |
+| `CHEAPINBOXES_AZURE_PROMO_CODE` (optional) | an Azure Inboxes coupon — regular codes do not apply to Azure | auto-applied to `ci_order_azure` |
 
 The two sides are independent — with only a CheapInboxes key the `porkbun_*` tools error cleanly and everything else works, and vice versa.
 
@@ -72,6 +74,14 @@ Ask your MCP client to run the `runbook` tool, or follow it yourself:
 8. Poll `ci_get_domain` until `status: "active"` (`include_runs: true` adds provisioning-step history for debugging).
 9. `ci_mailbox_credentials` for logins (password, app password, IMAP/SMTP) or `ci_sync_integration` to push mailboxes to your sequencer.
 
+### Azure Inboxes
+
+Up to 20 Microsoft-powered inboxes per domain, domain included, one flat monthly price per domain (`ci_mailbox_pricing` → `azureDomainPriceCents`). New domains must be a regular extension costing at most $12/yr (.com, .co, .org, .info). A domain you already own goes through `ci_stage_imports` first and is passed with `isExisting: true`; its live inboxes count toward the 20.
+
+1. `ci_order_azure` without `human_approved` — charges nothing and returns a preview built from read-only calls: inbox count and ownership per domain, flat price × domains, promo status, the card, and a `problems` list (TLD over $12, owned domain without `isExisting`, over 20 inboxes, not staged).
+2. The same call with `human_approved: true`. **It charges in the same call — CheapInboxes has no Azure quote endpoint.** Keep the returned `idempotency_key`: after a timeout or 5xx, retry with that key and the same body, never a new one.
+3. Poll `ci_list_domains` with the `order_id`, then `ci_list_mailboxes`. Pass `integration_id` on the order to connect the inboxes to your sequencer on completion.
+
 ## Tool map
 
 | Area | Tools |
@@ -79,7 +89,7 @@ Ask your MCP client to run the `runbook` tool, or follow it yourself:
 | Guide | `runbook` |
 | Porkbun | `porkbun_ping`, `porkbun_pricing`, `porkbun_check_domain`, `porkbun_register_domain` ⚠💰, `porkbun_list_domains`, `porkbun_get_nameservers`, `porkbun_set_nameservers`, `porkbun_dns` |
 | CheapInboxes discovery | `ci_org`, `ci_tld_pricing`, `ci_mailbox_pricing`, `ci_search_domains` |
-| Import → order | `ci_stage_imports`, `ci_list_staged_imports`, `ci_remove_staged_import`, `ci_quote`, `ci_checkout` ⚠💰, `ci_get_order` |
+| Import → order | `ci_stage_imports`, `ci_list_staged_imports`, `ci_remove_staged_import`, `ci_quote`, `ci_checkout` ⚠💰, `ci_order_azure` ⚠💰, `ci_get_order` |
 | Domains | `ci_list_domains`, `ci_get_domain`, `ci_domain_nameservers` |
 | Mailboxes | `ci_list_mailboxes`, `ci_get_mailbox`, `ci_mailbox_credentials` 🔐, `ci_create_mailboxes` ⚠💰, `ci_update_mailbox` |
 | Platform sync | `ci_list_integrations`, `ci_sync_integration` |
@@ -92,10 +102,23 @@ The escape hatches cover everything not curated: CheapInboxes DNS records, DMARC
 
 ## Safety rails
 
+- **Human approval gate.** Every ⚠💰 tool (`porkbun_register_domain` live, `ci_checkout`, `ci_order_azure`, `ci_create_mailboxes`) needs `human_approved: true`. Without it, the call charges nothing and returns the quote or preview for a person to approve. The tool descriptions tell the model never to set the flag on its own.
+- `ci_api` refuses the order-placing POSTs (`/v1/orders/checkout`, `/v1/orders/azure-inboxes`, `/v1/domains/{id}/mailboxes`), so the raw hatch is not a way around the gate.
 - `porkbun_register_domain` previews by default; a purchase requires an explicit `dry_run: false`, an exact `cost_cents` match, and gets an idempotency key.
 - `ci_checkout` has no server-side dry run — **always run `ci_quote` first** (identical cart shape, so it's a copy-paste).
 - Rate limits: CheapInboxes 120 req/min; Porkbun 1 availability check / 10 s, 1 registration attempt / 10 s, 50 registrations / day.
 - Porkbun sandbox: use `pk1_sb_` / `sk1_sb_` keys (and `PORKBUN_BASE_URL` if needed) to rehearse purchases with fake credit.
+
+## Changelog
+
+**1.1.0**
+- New `ci_order_azure` for Azure Inboxes, with a local preview (there is no Azure quote endpoint) and idempotent retries.
+- Human approval gate on every tool that spends money. **Breaking:** `ci_checkout`, `ci_create_mailboxes` and live `porkbun_register_domain` now return a quote/preview unless called with `human_approved: true`.
+- `ci_api` refuses order-placing POSTs.
+- `CHEAPINBOXES_PROMO_CODE` and `CHEAPINBOXES_AZURE_PROMO_CODE` are auto-applied.
+- `.env` is re-read on every call, so key edits apply without restarting the server.
+
+**1.0.0** — initial release.
 
 ## License
 

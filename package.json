@@ -1,6 +1,6 @@
 {
   "name": "cheapinboxes-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "MCP server for the CheapInboxes API + Porkbun domain buying — search, buy, import, provision mailboxes, and sync to sending platforms from any MCP client.",
   "license": "MIT",
   "author": "Ilija Ćosić",
